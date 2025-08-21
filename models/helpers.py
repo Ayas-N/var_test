@@ -2,6 +2,25 @@ import torch
 from torch import nn as nn
 from torch.nn import functional as F
 
+def info_nce(q, k, temperature=0.07):
+    """
+    q: [B, C] embeddings from view 1
+    k: [B, C] embeddings from view 2
+    """
+    B, C = q.shape
+
+    # Normalize embeddings
+    q = F.normalize(q, dim=1)
+    k = F.normalize(k, dim=1)
+
+    # Compute similarity matrix [B, B]
+    logits = torch.matmul(q, k.T) / temperature
+
+    # Labels: positives are diagonal (i matched with i)
+    labels = torch.arange(B, device=q.device)
+
+    return F.cross_entropy(logits, labels)
+
 
 def sample_with_top_k_top_p_(logits_BlV: torch.Tensor, top_k: int = 0, top_p: float = 0.0, rng=None, num_samples=1) -> torch.Tensor:  # return idx, shaped (B, l)
     B, l, V = logits_BlV.shape

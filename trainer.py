@@ -7,7 +7,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
 import dist
-from models import VAR, VQVAE, VectorQuantizer2
+from models import VAR, VQVAE, VectorQuantizer2, helpers
 from utils.amp_sc import AmpOptimizer
 from utils.misc import MetricLogger, TensorboardLogger
 
@@ -58,9 +58,10 @@ class VARTrainer(object):
         stt = time.time()
         training = self.var_wo_ddp.training
         self.var_wo_ddp.eval()
-        for inp_B3HW, label_B in ld_val:
+        for inp_B3HW, tgt_B3HW, label_B in ld_val:
             B, V = label_B.shape[0], self.vae_local.vocab_size
             inp_B3HW = inp_B3HW.to(dist.get_device(), non_blocking=True)
+            tgt_B3HW = tgt_B3HW.to(dist.get_device(), non_blocking=True)
             label_B = label_B.to(dist.get_device(), non_blocking=True)
             
             gt_idx_Bl: List[ITen] = self.vae_local.img_to_idxBl(inp_B3HW)
@@ -83,81 +84,111 @@ class VARTrainer(object):
         L_mean, L_tail, acc_mean, acc_tail, _ = stats.tolist()
         return L_mean, L_tail, acc_mean, acc_tail, tot, time.time()-stt
     
+
+    # Added InfoNCE loss
     def train_step(
-        self, it: int, g_it: int, stepping: bool, metric_lg: MetricLogger, tb_lg: TensorboardLogger,
-        inp_B3HW: FTen, label_B: Union[ITen, FTen], prog_si: int, prog_wp_it: float,
-    ) -> Tuple[Optional[Union[Ten, float]], Optional[float]]:
-        # if progressive training
+        self,
+        it: int,
+        g_it: int,
+        stepping: bool,
+        metric_lg,
+        tb_lg,
+        inp_B3HW: torch.Tensor,     # source images (query)
+        inp_k_B3HW: torch.Tensor,   # target images (key)
+        label_B,                    # unused (kept for compat)
+        prog_si: int,
+        prog_wp_it: float,
+    ):
+        """
+        One training step for unpaired H&E stain normalization:
+        - inp_B3HW = source domain images (B, 3, H, W)
+        - inp_k_B3HW = target domain images (B, 3, H, W)
+        """
+        # progressive training bookkeeping
         self.var_wo_ddp.prog_si = self.vae_local.quantize.prog_si = prog_si
         if self.last_prog_si != prog_si:
-            if self.last_prog_si != -1: self.first_prog = False
+            if self.last_prog_si != -1:
+                self.first_prog = False
             self.last_prog_si = prog_si
             self.prog_it = 0
         self.prog_it += 1
         prog_wp = max(min(self.prog_it / prog_wp_it, 1), 0.01)
-        if self.first_prog: prog_wp = 1    # no prog warmup at first prog stage, as it's already solved in wp
-        if prog_si == len(self.patch_nums) - 1: prog_si = -1    # max prog, as if no prog
-        
-        # forward
-        B, V = label_B.shape[0], self.vae_local.vocab_size
+        if self.first_prog:
+            prog_wp = 1
+        if prog_si == len(self.patch_nums) - 1:
+            prog_si = -1
+
+        B, V = inp_B3HW.shape[0], self.vae_local.vocab_size
         self.var.require_backward_grad_sync = stepping
-        
-        gt_idx_Bl: List[ITen] = self.vae_local.img_to_idxBl(inp_B3HW)
+
+        # === Forward through VAE → discrete tokens ===
+        gt_idx_Bl: List[torch.Tensor] = self.vae_local.img_to_idxBl(inp_B3HW)
         gt_BL = torch.cat(gt_idx_Bl, dim=1)
-        x_BLCv_wo_first_l: Ten = self.quantize_local.idxBl_to_var_input(gt_idx_Bl)
-        
+        x_BLCv_wo_first_l: torch.Tensor = self.quantize_local.idxBl_to_var_input(gt_idx_Bl)
+
         with self.var_opt.amp_ctx:
-            self.var_wo_ddp.forward
             logits_BLV = self.var(label_B, x_BLCv_wo_first_l)
-            loss = self.train_loss(logits_BLV.view(-1, V), gt_BL.view(-1)).view(B, -1)
-            if prog_si >= 0:    # in progressive training
+            loss_recon = self.train_loss(logits_BLV.view(-1, V), gt_BL.view(-1)).view(B, -1)
+
+            # progressive training weights
+            if prog_si >= 0:
                 bg, ed = self.begin_ends[prog_si]
                 assert logits_BLV.shape[1] == gt_BL.shape[1] == ed
                 lw = self.loss_weight[:, :ed].clone()
                 lw[:, bg:ed] *= min(max(prog_wp, 0), 1)
-            else:               # not in progressive training
+            else:
                 lw = self.loss_weight
-            loss = loss.mul(lw).sum(dim=-1).mean()
-        
-        # backward
-        grad_norm, scale_log2 = self.var_opt.backward_clip_step(loss=loss, stepping=stepping)
-        
-        # log
-        pred_BL = logits_BLV.data.argmax(dim=-1)
+
+            loss_recon = loss_recon.mul(lw).sum(dim=-1).mean()
+            loss_contrast = torch.tensor(0.0, device=inp_B3HW.device)
+
+            # # === Contrastive Loss (InfoNCE between src & tgt) ===
+            # if inp_k_B3HW is not None:
+            #     z_q = self.vae_local.encoder(inp_B3HW)
+            #     z_k = self.vae_local.encoder(inp_k_B3HW)
+
+            #     feat_q = torch.nn.functional.adaptive_avg_pool2d(z_q, 1).flatten(1)
+            #     feat_k = torch.nn.functional.adaptive_avg_pool2d(z_k, 1).flatten(1)
+
+            #     loss_contrast = helpers.info_nce(feat_q, feat_k, temperature=0.07)
+            # else:
+            #     loss_contrast = torch.tensor(0.0, device=inp_B3HW.device)
+
+            # === Total Loss ===
+            lam = 0.1
+            total_loss = loss_recon + lam * loss_contrast
+
+        # === Backprop ===
+        grad_norm, scale_log2 = self.var_opt.backward_clip_step(loss=total_loss, stepping=stepping)
+
+        # === Logging ===
         if it == 0 or it in metric_lg.log_iters:
+            pred_BL = logits_BLV.data.argmax(dim=-1)
             Lmean = self.val_loss(logits_BLV.data.view(-1, V), gt_BL.view(-1)).item()
             acc_mean = (pred_BL == gt_BL).float().mean().item() * 100
-            if prog_si >= 0:    # in progressive training
+
+            if prog_si >= 0:
                 Ltail = acc_tail = -1
-            else:               # not in progressive training
-                Ltail = self.val_loss(logits_BLV.data[:, -self.last_l:].reshape(-1, V), gt_BL[:, -self.last_l:].reshape(-1)).item()
+            else:
+                Ltail = self.val_loss(
+                    logits_BLV.data[:, -self.last_l:].reshape(-1, V),
+                    gt_BL[:, -self.last_l:].reshape(-1),
+                ).item()
                 acc_tail = (pred_BL[:, -self.last_l:] == gt_BL[:, -self.last_l:]).float().mean().item() * 100
-            grad_norm = grad_norm.item()
-            metric_lg.update(Lm=Lmean, Lt=Ltail, Accm=acc_mean, Acct=acc_tail, tnm=grad_norm)
-        
-        # log to tensorboard
+
+            grad_norm_val = grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
+            metric_lg.update(Lm=Lmean, Lt=Ltail, Accm=acc_mean, Acct=acc_tail, tnm=grad_norm_val)
+            metric_lg.update(Lcontrast=loss_contrast.item(), Ltotal=total_loss.item())
+
         if g_it == 0 or (g_it + 1) % 500 == 0:
-            prob_per_class_is_chosen = pred_BL.view(-1).bincount(minlength=V).float()
-            dist.allreduce(prob_per_class_is_chosen)
-            prob_per_class_is_chosen /= prob_per_class_is_chosen.sum()
-            cluster_usage = (prob_per_class_is_chosen > 0.001 / V).float().mean().item() * 100
             if dist.is_master():
-                if g_it == 0:
-                    tb_lg.update(head='AR_iter_loss', z_voc_usage=cluster_usage, step=-10000)
-                    tb_lg.update(head='AR_iter_loss', z_voc_usage=cluster_usage, step=-1000)
-                kw = dict(z_voc_usage=cluster_usage)
-                for si, (bg, ed) in enumerate(self.begin_ends):
-                    if 0 <= prog_si < si: break
-                    pred, tar = logits_BLV.data[:, bg:ed].reshape(-1, V), gt_BL[:, bg:ed].reshape(-1)
-                    acc = (pred.argmax(dim=-1) == tar).float().mean().item() * 100
-                    ce = self.val_loss(pred, tar).item()
-                    kw[f'acc_{self.resos[si]}'] = acc
-                    kw[f'L_{self.resos[si]}'] = ce
-                tb_lg.update(head='AR_iter_loss', **kw, step=g_it)
-                tb_lg.update(head='AR_iter_schedule', prog_a_reso=self.resos[prog_si], prog_si=prog_si, prog_wp=prog_wp, step=g_it)
-        
+                tb_lg.update(head='AR_iter_loss', Lcontrast=loss_contrast.item(), Ltotal=total_loss.item(), step=g_it)
+                tb_lg.update(head='AR_iter_schedule', prog_si=prog_si, prog_wp=prog_wp, step=g_it)
+
         self.var_wo_ddp.prog_si = self.vae_local.quantize.prog_si = -1
+
         return grad_norm, scale_log2
+
     
     def get_config(self):
         return {
